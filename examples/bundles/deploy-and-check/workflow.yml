@@ -1,0 +1,117 @@
+version: "1.0"
+name: deploy-and-check
+description: 示例场景——Linux 部署 + Windows 健康检查 + HTTP 通知,演示串行/并行/条件分支/会话复用/多目标
+
+vars:
+  release_tag: "v1.2.3"
+
+# 工作流启动时统一建连(fail-fast),后续节点通过 session 引用复用
+sessions:
+  - id: bastion          # 跳板机
+    type: ssh
+    host: 1.2.3.4
+    cred: ref:bastion
+
+  - id: web01            # Linux 业务机,走跳板
+    type: ssh
+    host: 10.0.0.11
+    cred: ref:web01
+    via: bastion
+    keepalive: 30s
+
+  - id: win01            # Windows 机
+    type: winrm
+    host: 10.0.0.31
+    transport: ntlm
+    cred: ref:win01
+
+  - id: payapi           # 内部 REST API
+    type: http
+    base_url: https://api.internal.local
+    cred: ref:payapi
+
+defaults:
+  on_failure: abort
+  retries: 0
+  timeout: 120s
+  max_concurrency: 5
+
+nodes:
+  # ---- 串行:上传脚本 → 部署 ----
+  - id: upload_pkg
+    type: upload
+    session: web01
+    src: scripts/deploy.sh
+    dest: /tmp/deploy.sh
+
+  - id: deploy
+    type: shell
+    session: web01
+    needs: [upload_pkg]
+    timeout: 300s
+    retries: 2
+    on_failure: continue          # 关键:失败也不中止,把决策权交给下游 gate
+    script: |
+      bash /tmp/deploy.sh {{ vars.release_tag }}
+    capture:
+      code: "{{ result.exit_code }}"          # 退出码(执行失败信号)
+      status: "{{ result.status }}"           # success / failed / timeout
+      version:                                # 从命令行输出正则提取
+        from: stdout
+        regex: "deployed version=(\\S+)"
+        default: "unknown"
+      deploy_ok:                              # 从远端生成的结果文件读取并解析
+        from: file:/tmp/deploy-result.json
+        as: json
+        path: $.success
+        default: false
+
+  # ---- 并行:下面两个都只 needs:[deploy],互不依赖 → 自动并行 ----
+  - id: health_web                 # Linux 侧健康检查
+    type: switch
+    session: web01
+    needs: [deploy]
+    script: curl -fsS localhost:8080/health
+    capture:
+      code: "{{ result.exit_code }}"
+
+  - id: check_win                  # Windows 侧检查(携带脚本自动上传执行)
+    type: script
+    session: win01
+    needs: [deploy]
+    src: scripts/healthcheck.ps1
+    capture:
+      code: "{{ result.exit_code }}"
+
+  # ---- 条件分支:综合判断「执行失败 + 命令行输出 + 结果文件」三类信号 ----
+  - id: gate
+    type: switch
+    needs: [deploy, health_web, check_win]
+    cases:
+      # 1) 部署本身失败(执行失败信号)→ 回滚
+      - when: "{{ nodes.deploy.status == 'failed' }}"
+        goto: rollback
+      # 2) 结果文件说不成功,或版本号对不上(结果文件 + 命令行输出)→ 回滚
+      - when: "{{ nodes.deploy.deploy_ok != true or nodes.deploy.version != vars.release_tag }}"
+        goto: rollback
+      # 3) 两侧健康检查都通过 → 通知成功
+      - when: "{{ nodes.health_web.code == 0 and nodes.check_win.code == 0 }}"
+        goto: notify_ok
+      - default: rollback
+
+  - id: notify_ok
+    type: http
+    session: payapi
+    method: POST
+    path: /v1/notify
+    body:
+      level: info
+      msg: "release {{ vars.release_tag }} deployed & healthy"
+    expect:
+      status: 200
+
+  - id: rollback
+    type: shell
+    session: web01
+    on_failure: abort
+    script: bash /tmp/deploy.sh --rollback

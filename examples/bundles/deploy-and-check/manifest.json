@@ -1,0 +1,26 @@
+{
+  "name": "deploy-and-check",
+  "version": "1.0.0",
+  "created_at": "2026-06-12T00:00:00Z",
+  "created_by": "orchestrator@internal",
+  "dsl_version": "1.0",
+  "targets": {
+    "ssh": ["bastion", "web01"],
+    "winrm": ["win01"],
+    "http": ["payapi"]
+  },
+  "files": {
+    "workflow.yml": { "sha256": "<填充:打包时计算>" },
+    "scripts/deploy.sh": { "sha256": "<填充:打包时计算>" },
+    "scripts/healthcheck.ps1": { "sha256": "<填充:打包时计算>" },
+    "secrets.enc": { "sha256": "<填充:打包时计算>" }
+  },
+  "encryption": {
+    "scheme": "sops+age",
+    "recipients": ["<外网执行端 age 公钥>"]
+  },
+  "signature": {
+    "algorithm": "minisign",
+    "file": "bundle.sig"
+  }
+}
